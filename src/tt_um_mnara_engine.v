@@ -59,13 +59,16 @@
 // other register gets its clock through one gate, which opens when a command, a
 // clear or a reset has been read from the pins and closes again once the command
 // has passed through every step. An idle chip clocks 34 of its registers.
+// Command 7 carries nothing out but keeps the gate open: a host that holds it
+// on the pins whenever it has no work has a chip that never sleeps.
 // The pins follow the Tiny Tapeout module template.
 //
 //   ui_in[7:0]   data. load weight: weight in [3:0]. load activation: all 8 bits.
 //                learn: error in [3:0], rate in [5:4]. probe: lane in [2:0].
 //                back: lane in [2:0], error in [7:4].
 //   uio_in[7], uio_in[1:0]   command: 0 idle, 1 load weight, 2 load activation,
-//                3 fire, 4 learn, 5 probe, 6 back (7 does nothing)
+//                3 fire, 4 learn, 5 probe, 6 back, 7 stay awake (nothing is
+//                carried out, but the clock is kept on)
 //   uio_in[2]    clear the sum and the count, and drop every fire, back or probe still
 //                on its way (weights and activations are kept; loads and learn still happen)
 //   uio_in[4:3]  which byte to show: 0 sum[7:0], 1 sum[15:8], 2 sum[23:16], 3 count
@@ -208,12 +211,13 @@ module tt_um_mnara_engine #(
     // The registers above watch the pins and are clocked all the time. Every register
     // below gets its clock through one gate. It opens for the clock on which a
     // command, a clear or a reset read from the pins reaches step 2, and stays open
-    // for LINGER more clocks. A command needs eight of those to pass through steps 3
+    // for LINGER more clocks. Command 7 opens it too and does nothing else, so sleeping
+    // can be switched off from the pins. A command needs eight of those to pass through steps 3
     // to 10; the rest are spare. While the gate is shut nothing is on its way, so
     // no register below would change anything that matters.
     localparam [3:0] LINGER = 4'd11;
     reg  [3:0] linger;
-    wire wake  = reset_in || in_clear || (in_command != 3'd0 && in_command != 3'd7);
+    wire wake  = reset_in || in_clear || (in_command != 3'd0);
     wire awake = wake || (linger != 4'd0);
     always @(posedge clk) linger <= wake ? LINGER : (linger != 4'd0) ? linger - 4'd1 : 4'd0;
     mnara_clock_gate gate (.clk(clk), .enable(awake), .gated(gclk));

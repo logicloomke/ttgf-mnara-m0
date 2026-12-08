@@ -1,5 +1,6 @@
 # Mnara M0 tensor engine: cocotb test against the bit-exact Python reference model.
 
+import os
 import random
 
 import cocotb
@@ -46,7 +47,10 @@ class ClockTally:
             share = self.edges / (self.clocks * ALL_REGISTERS)
             dut._log.info(f"    clock edges delivered while {what}: {100 * share:.1f}% of the registers' "
                           f"({self.clocks} clocks)")
+        else:
+            share = None
         self.clocks = self.edges = 0
+        return share
 
 
 TALLY = None
@@ -128,15 +132,28 @@ async def test_project(dut):
     dut.ena.value = 1
     dut.ui_in.value = 0
     dut.uio_in.value = 0
-    dut.rst_n.value = 0
-    await ClockCycles(dut.clk, 5)
-    await Timer(AFTER_EDGE_NS, unit="ns")
+    if os.environ.get("GATES") == "yes":
+        dut.rst_n.value = 0
+        await ClockCycles(dut.clk, 5)
+        await Timer(AFTER_EDGE_NS, unit="ns")
+        await step(dut, model, 0, 0, rst_n=0)
+    else:
+        # From power-up, with every register unknown: reset low over one falling edge is enough.
+        dut._log.info("Power-up: every register unknown, then reset low for one clock")
+        dut.rst_n.value = 1
+        await ClockCycles(dut.clk, 3)
+        await Timer(AFTER_EDGE_NS, unit="ns")
+        dut.rst_n.value = 0
+        await ClockCycles(dut.clk, 1)
+        await Timer(AFTER_EDGE_NS, unit="ns")
+        dut.rst_n.value = 1
+        await ClockCycles(dut.clk, 2)                    # the reset acts two clocks after it is read
+        await Timer(AFTER_EDGE_NS, unit="ns")
 
     global TALLY
     TALLY = ClockTally(dut)
 
     dut._log.info("The worked example from docs/info.md")
-    await step(dut, model, 0, 0, rst_n=0)
     for weight in (3, -1, 7, -8):
         await step(dut, model, weight, pins(LOAD_WEIGHT))
     for activation in (-77, 5, 127, -128):
@@ -154,7 +171,8 @@ async def test_project(dut):
     TALLY.report(dut, "loading, firing once and reading")
     for _ in range(200):
         await step(dut, model, 0, pins())
-    TALLY.report(dut, "idle")
+    share = TALLY.report(dut, "idle")
+    assert share is None or share < 0.03, share
     for bank in range(BANKS):
         await step(dut, model, 0, pins(clear=1))
     for _ in range(200):
@@ -251,16 +269,110 @@ async def test_project(dut):
     assert xor_is_learned(after), after
 
     TALLY.report(dut, "training two layers")
+
+    dut._log.info("Every 4-bit weight times every 8-bit activation, eight products a fire")
+    for weight in range(-8, 8):
+        for _ in range(LANES):
+            await step(dut, model, weight, pins(LOAD_WEIGHT))
+        for first in range(-128, 128, LANES):
+            acts = list(range(first, first + LANES))
+            await load_acts(dut, model, acts)
+            assert await fire_and_read(dut, model, 0) == weight * sum(acts), (weight, first)
+
+    dut._log.info("A learn's write: 100 x 3 is 300, then down to -300, then stopped at both ends")
+
+    async def learn_and_probe(error):
+        await step(dut, model, learn_data(error, 0), pins(LEARN))
+        await settle(dut, model)
+        await step(dut, model, 0, pins(PROBE))
+        await settle(dut, model)
+        return await read_sum(dut, model)
+
+    await step(dut, model, 0, 0, rst_n=0)
+    await step(dut, model, 100, pins(LOAD_ACT))
+    assert await learn_and_probe(3) == 300
+    assert await learn_and_probe(-6) == -300
+    for _ in range(4):
+        await learn_and_probe(7)
+    assert await learn_and_probe(7) == 2047
+    for _ in range(7):
+        await learn_and_probe(-8)
+    assert await learn_and_probe(-8) == -2048
+
+    dut._log.info("The count wraps after 256 fires and the sum at 24 bits")
+    for _ in range(LANES):
+        await step(dut, model, -8, pins(LOAD_WEIGHT))
+    await load_acts(dut, model, [-128] * LANES)
+    await step(dut, model, 0, pins(clear=1))
+    for _ in range(257):
+        await step(dut, model, 0, pins(FIRE))
+    await settle(dut, model)
+    await step(dut, model, 0, pins(show=3))
+    assert int(dut.uo_out.value) == 1 and model.value == 257 * 8192
+    await step(dut, model, 0, pins(clear=1))
+    for _ in range(1024):
+        await step(dut, model, 0, pins(FIRE))
+    await settle(dut, model)
+    assert await read_sum(dut, model) == -(1 << 23)          # 1024 x 8192 = 2^23, one past the largest
+    await step(dut, model, 0, pins(show=3))
+    assert int(dut.uo_out.value) == 0
+
+    dut._log.info("A reset at every step of the commands on their way, with the sum showing, and while asleep")
+    for wait in list(range(13)) + [40]:
+        await step(dut, model, 3, pins(LOAD_WEIGHT, bank=1))
+        await step(dut, model, 7, pins(LOAD_ACT))
+        await step(dut, model, 0, pins(FIRE, bank=1))
+        await settle(dut, model)
+        assert model.value != 0
+        await step(dut, model, 0, pins(FIRE, bank=1))
+        await step(dut, model, learn_data(5, 0), pins(LEARN, bank=1))
+        await step(dut, model, 5, pins(LOAD_WEIGHT, bank=2))
+        await step(dut, model, 0, pins(PROBE, bank=1))
+        await step(dut, model, back_data(0, 3), pins(BACK, bank=1))
+        for k in range(wait):
+            await step(dut, model, 0, pins(show=k % 4))
+        await step(dut, model, 6, pins(LOAD_WEIGHT, bank=1, show=wait % 3), rst_n=0)   # a command given with it is lost
+        await step(dut, model, 9, pins(LOAD_ACT, show=wait % 3))                       # the next ones are not
+        await step(dut, model, 2, pins(LOAD_WEIGHT, bank=1, show=wait % 3))
+        await step(dut, model, 0, pins(FIRE, bank=1, show=wait % 3))
+        await settle(dut, model)
+        assert await read_sum(dut, model) == 18
+        await step(dut, model, 0, pins(show=3))
+        assert int(dut.uo_out.value) == 1
+        for bank in (1, 2):
+            await step(dut, model, 1, pins(PROBE, bank=bank))
+            await settle(dut, model)
+            assert await read_sum(dut, model) == 0           # slot 1 of each bank was cleared
+
     dut._log.info("20,000 random clocks, with occasional resets")
     for _ in range(20000):
         await step(dut, model, rng.randrange(256), rng.randrange(256), rst_n=0 if rng.random() < 0.005 else 1)
+
+    dut._log.info("20,000 more with few clears, so sums build up and resets hit a sum that shows")
+    for _ in range(20000):
+        uio = rng.randrange(256)
+        if rng.random() >= 0.02:
+            uio &= ~4
+        await step(dut, model, rng.randrange(256), uio, rst_n=0 if rng.random() < 0.005 else 1)
 
     TALLY.report(dut, "taking random commands")
     dut._log.info("5,000 random commands with idle gaps of up to 40 clocks, so the chip sleeps and wakes")
     for _ in range(5000):
         await step(dut, model, rng.randrange(256), rng.randrange(256))
         for _ in range(rng.choice((0, 0, 1, 3, 9, 11, 12, 13, 25, 40))):
-            # no command and no clear (command 0, or 7 which does nothing); data, bank and byte still change
-            await step(dut, model, rng.randrange(256), (rng.randrange(256) & 0x78) | rng.choice((0x00, 0x83)))
-    TALLY.report(dut, "taking a command now and then")
+            # no command and no clear; data, bank and byte still change
+            await step(dut, model, rng.randrange(256), rng.randrange(256) & 0x78)
+    share = TALLY.report(dut, "taking a command now and then")
+    assert share is None or share < 0.9, share
+
+    dut._log.info("The same with command 7 held between commands: the chip must never sleep")
+    for _ in range(3):                                   # command 7 takes two clocks to reach the gate
+        await step(dut, model, 0, 0x83)
+    TALLY.clocks = TALLY.edges = 0
+    for _ in range(1500):
+        await step(dut, model, rng.randrange(256), rng.randrange(256))
+        for _ in range(rng.choice((0, 0, 1, 3, 9, 11, 12, 13, 25, 40))):
+            await step(dut, model, rng.randrange(256), (rng.randrange(256) & 0x78) | 0x83)
+    share = TALLY.report(dut, "kept awake with command 7")
+    assert share is None or share == 1.0, share
     assert int(dut.uio_oe.value) == 0

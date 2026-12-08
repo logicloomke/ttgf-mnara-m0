@@ -102,6 +102,7 @@ class Engine:
         self.low, self.high = 0, 0                            # the running sum, 12 bits each
         self.carry, self.upper = 0, 0                         # from step 9 to step 10
         self.count = 0
+        self.resets = [False, False]                          # the reset pin, as read one and two clocks ago
 
     @property
     def weights(self) -> list[list[int]]:
@@ -114,10 +115,17 @@ class Engine:
         return (self.high << 12) | self.low
 
     def step(self, ui_in: int, uio_in: int, rst_n: int = 1) -> int:
-        if not rst_n:
-            self.__init__()
-        else:
-            self._edge(ui_in, uio_in)
+        """One rising clock edge. The reset pin is read like any other pin and acts two clocks
+        later, on the edge where a command read with it would be carried out. It clears the
+        stores, the sum, the count and everything on its way, and wins over that command."""
+        self._edge(ui_in, uio_in)
+        if self.resets[1]:
+            self.masters = [[0] * LANES for _ in range(BANKS)]
+            self.acts = [0] * LANES
+            self.kind = [IDLE] * 10
+            self.learning = [None] * 9
+            self.low, self.high, self.carry, self.upper, self.count = 0, 0, 0, 0, 0
+        self.resets = [not rst_n, self.resets[0]]
         return self.show(uio_in)
 
     def _edge(self, ui_in: int, uio_in: int) -> None:

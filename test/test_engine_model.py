@@ -147,6 +147,25 @@ class TensorEngine(unittest.TestCase):
         self.assertTrue(any(r[0] == 0 for r in rows[10:]))
 
 
+class Reset(unittest.TestCase):
+    def test_a_reset_acts_two_clocks_after_it_is_read(self):
+        e = Engine()
+        e.load([3], [7])
+        e.step(0, pins(FIRE))
+        e.settle()
+        self.assertEqual(e.value, 21)
+        seen = [e.step(0, pins(), rst_n=0)] + [e.step(0, pins()) for _ in range(3)]
+        self.assertEqual(seen, [21, 21, 0, 0])
+        self.assertEqual(e.read_master(0, 0), 0)
+
+    def test_a_command_given_with_the_reset_is_lost_and_the_next_is_not(self):
+        e = Engine()
+        e.step(6, pins(LOAD_WEIGHT), rst_n=0)
+        e.step(2, pins(LOAD_WEIGHT))
+        e.settle()
+        self.assertEqual(e.weights[0][:2], [2, 0])
+
+
 class ByteSelector(unittest.TestCase):
     def test_the_byte_selector_acts_at_once(self):
         e = Engine()

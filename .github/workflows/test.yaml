@@ -23,6 +23,11 @@ jobs:
         shell: bash
         run: pip install -r test/requirements.txt
 
+      - name: Run the reference model's own tests
+        run: |
+          cd test
+          python -m unittest test_engine_model
+
       - name: Run tests
         run: |
           cd test
