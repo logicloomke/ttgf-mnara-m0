@@ -54,6 +54,11 @@
 // And a signal that many cells need, such as "bank 2 is loading", is kept in
 // several registers that hold the same value, one for each lane, so that no
 // register has to drive more than about a dozen cells.
+//
+// SLEEPING. Only the registers that watch the pins are clocked all the time. Every
+// other register gets its clock through one gate, which opens when a command, a
+// clear or a reset has been read from the pins and closes again once the command
+// has passed through every step. An idle chip clocks 34 of its registers.
 // The pins follow the Tiny Tapeout module template.
 //
 //   ui_in[7:0]   data. load weight: weight in [3:0]. load activation: all 8 bits.
@@ -99,6 +104,23 @@ module mnara_add #(
 
     assign sum  = {s2[L2-1:0], s1[L1-1:0], s0[L0-1:0]};
     assign cout = s2[L2];
+endmodule
+
+// Lets the clock through only while `enable` is 1. `enable` is taken while the clock
+// is low, so the gated clock never has a short pulse. On the chip this is the
+// library's clock-gating cell; MNARA_SIM swaps in a plain description for simulation.
+module mnara_clock_gate (
+    input  wire clk,
+    input  wire enable,
+    output wire gated
+);
+`ifdef MNARA_SIM
+    reg open;
+    always @(clk or enable) if (!clk) open = enable;
+    assign gated = clk & open;
+`else
+    gf180mcu_fd_sc_mcu7t5v0__icgtp_4 gate (.CLK(clk), .E(enable), .TE(1'b0), .Q(gated));
+`endif
 endmodule
 
 module tt_um_mnara_engine #(
@@ -157,9 +179,10 @@ module tt_um_mnara_engine #(
     reg             reset_in;
     reg [BANKS-1:0] reset_bank;
     reg             reset_acts, reset_way, reset_write, reset_sum;
-    always @(posedge clk) begin : block1
+    wire            gclk;                    // the gated clock (see "the clock" below)
+    always @(posedge clk) reset_in <= pin_reset;
+    always @(posedge gclk) begin : block1
         integer i, b;
-        reset_in    <= pin_reset;
         reset_bank  <= {BANKS{reset_in}} ^ never[3:0];
         reset_acts  <= reset_in ^ never[4];
         reset_way   <= reset_in ^ never[5];
@@ -181,6 +204,20 @@ module tt_um_mnara_engine #(
     end
     assign never_from = {in_clear, in_bank, in_data};
 
+    // ------------------------------------------------------------------ the clock
+    // The registers above watch the pins and are clocked all the time. Every register
+    // below gets its clock through one gate. It opens for the clock on which a
+    // command, a clear or a reset read from the pins reaches step 2, and stays open
+    // for LINGER more clocks. A command needs eight of those to pass through steps 3
+    // to 10; the rest are spare. While the gate is shut nothing is on its way, so
+    // no register below would change anything that matters.
+    localparam [3:0] LINGER = 4'd11;
+    reg  [3:0] linger;
+    wire wake  = reset_in || in_clear || (in_command != 3'd0 && in_command != 3'd7);
+    wire awake = wake || (linger != 4'd0);
+    always @(posedge clk) linger <= wake ? LINGER : (linger != 4'd0) ? linger - 4'd1 : 4'd0;
+    mnara_clock_gate gate (.clk(clk), .enable(awake), .gated(gclk));
+
     // ------------------------------------------------------------------ step 2: the command, decoded
     reg [7:0] data;
     reg [1:0] bank;
@@ -199,7 +236,7 @@ module tt_um_mnara_engine #(
     wire is_probe = (in_command == PROBE) && !in_clear;
     wire is_back  = (in_command == BACK)  && !in_clear;
     wire is_learn = (in_command == LEARN);
-    always @(posedge clk) begin : block3
+    always @(posedge gclk) begin : block3
         integer i, b;
         data       <= in_data;
         bank       <= in_bank;
@@ -295,7 +332,7 @@ module tt_um_mnara_engine #(
 
     // ------------------------------------------------------------------ step 3: the stores
     // A weight being loaded wins over a learn's write to the same bank.
-    always @(posedge clk) begin : block6
+    always @(posedge gclk) begin : block6
         integer i, b;
         for (b = 0; b < BANKS; b = b + 1) begin
             for (i = 0; i < LANES; i = i + 1) begin
@@ -317,7 +354,7 @@ module tt_um_mnara_engine #(
     end
 
     // ------------------------------------------------------------------ step 3: what the command takes with it
-    always @(posedge clk) begin : block7
+    always @(posedge gclk) begin : block7
         integer i, b;
         // a back puts its weight where lane 0's activation would be
         took_acts[7:0] <= back ? {{4{probed[MW-1]}}, probed[MW-1:MW-4]} : acts[7:0];
@@ -438,7 +475,7 @@ module tt_um_mnara_engine #(
     wire lost7 = loading && lbank7 == bank;
 
     // steps 4 to 8: numbers only, so no reset
-    always @(posedge clk) begin : block10
+    always @(posedge gclk) begin : block10
         integer i, b;
         half_low  <= half_low_next;
         half_high <= half_high_next;
@@ -468,7 +505,7 @@ module tt_um_mnara_engine #(
     end
 
     // the learn on its way
-    always @(posedge clk) begin : block11
+    always @(posedge gclk) begin : block11
         integer i, b;
         if (reset_way) begin
             learn3 <= 1'b0;  learn4 <= 1'b0;  learn5 <= 1'b0;  learn6 <= 1'b0;  learn7 <= 1'b0;
@@ -485,7 +522,7 @@ module tt_um_mnara_engine #(
     end
 
     // the fire, probe or back on its way. A clear drops every one of them
-    always @(posedge clk) begin : block12
+    always @(posedge gclk) begin : block12
         integer i, b;
         if (reset_way || clear_way) begin
             kind3 <= NOTHING;  kind4 <= NOTHING;  kind5 <= NOTHING;  kind6 <= NOTHING;
@@ -498,7 +535,7 @@ module tt_um_mnara_engine #(
     end
 
     // step 9: the low half
-    always @(posedge clk) begin : block13
+    always @(posedge gclk) begin : block13
         integer i, b;
         if (reset_sum || clear_low) begin
             low <= 12'd0;  carry <= 1'b0;  upper <= 12'd0;
@@ -514,7 +551,7 @@ module tt_um_mnara_engine #(
     end
 
     // step 10: the high half
-    always @(posedge clk) begin : block14
+    always @(posedge gclk) begin : block14
         integer i, b;
         if (reset_sum || clear_high) begin
             high <= 12'd0;  count <= 8'd0;

@@ -12,6 +12,45 @@ from engine_model import (BACK, BANKS, FIRE, HIDDEN, HIDDEN_BIAS, HIDDEN_RATE, L
                           xor_start, xor_wanted)
 
 
+# Only the registers that watch the pins are clocked all the time; every other
+# register is behind one clock gate. Used to tally what share of register clock
+# edges the chip actually delivers. Both counts are from the finished layout.
+PLAIN_REGISTERS = 34
+GATED_REGISTERS = 1543
+ALL_REGISTERS = PLAIN_REGISTERS + GATED_REGISTERS
+
+
+class ClockTally:
+    """Counts register clock edges delivered, against every register being clocked on every clock.
+    It reads the clock gate's enable, which exists only in the simulation of the source design."""
+
+    def __init__(self, dut):
+        self.clocks = self.edges = 0
+        try:
+            self.awake = dut.user_project.awake
+        except AttributeError:
+            self.awake = None
+
+    def sample(self):
+        if self.awake is None:
+            return
+        try:
+            edges = PLAIN_REGISTERS + (GATED_REGISTERS if int(self.awake.value) else 0)
+        except ValueError:                # not yet known, straight after power-up
+            edges = ALL_REGISTERS
+        self.clocks += 1
+        self.edges += edges
+
+    def report(self, dut, what):
+        if self.awake is not None and self.clocks:
+            share = self.edges / (self.clocks * ALL_REGISTERS)
+            dut._log.info(f"    clock edges delivered while {what}: {100 * share:.1f}% of the registers' "
+                          f"({self.clocks} clocks)")
+        self.clocks = self.edges = 0
+
+
+TALLY = None
+
 AFTER_EDGE_NS = 5                 # pins change, and outputs are read, this long after a rising edge
 
 
@@ -22,6 +61,8 @@ async def step(dut, model, ui_in, uio_in, rst_n=1):
     dut.uio_in.value = uio_in
     dut.rst_n.value = rst_n
     expected = model.step(ui_in & 0xFF, uio_in, rst_n)
+    if TALLY is not None:
+        TALLY.sample()                # the enable now on the gate decides the coming edge
     await RisingEdge(dut.clk)
     await Timer(AFTER_EDGE_NS, unit="ns")
     assert int(dut.uo_out.value) == expected, f"got {int(dut.uo_out.value):#04x}, expected {expected:#04x}"
@@ -91,6 +132,9 @@ async def test_project(dut):
     await ClockCycles(dut.clk, 5)
     await Timer(AFTER_EDGE_NS, unit="ns")
 
+    global TALLY
+    TALLY = ClockTally(dut)
+
     dut._log.info("The worked example from docs/info.md")
     await step(dut, model, 0, 0, rst_n=0)
     for weight in (3, -1, 7, -8):
@@ -106,6 +150,19 @@ async def test_project(dut):
         read.append(int(dut.uo_out.value))
     assert read == [0x8D, 0x06, 0x00, 0x01], read
     assert model.value == 1677
+
+    TALLY.report(dut, "loading, firing once and reading")
+    for _ in range(200):
+        await step(dut, model, 0, pins())
+    TALLY.report(dut, "idle")
+    for bank in range(BANKS):
+        await step(dut, model, 0, pins(clear=1))
+    for _ in range(200):
+        await step(dut, model, 0, pins(FIRE, bank=_ % BANKS))
+    TALLY.report(dut, "firing on every clock")
+    await step(dut, model, 0, pins(clear=1))
+    await settle(dut, model)
+    TALLY.report(dut, "clearing")
 
     dut._log.info("A 40-term dot product, eight terms a clock, in bank 1")
     rng = random.Random(11)
@@ -169,6 +226,7 @@ async def test_project(dut):
     assert any(wrong[:10]), "it should start out wrong"
     assert wrong[-20:] == [0] * 20, "and end up right every time"
 
+    TALLY.report(dut, "training one layer")
     dut._log.info("Reading the learned weights back off the chip")
     learned = []
     for lane in range(LANES):
@@ -192,8 +250,17 @@ async def test_project(dut):
     dut._log.info(f"answers before {before}, after {after}")
     assert xor_is_learned(after), after
 
+    TALLY.report(dut, "training two layers")
     dut._log.info("20,000 random clocks, with occasional resets")
     for _ in range(20000):
         await step(dut, model, rng.randrange(256), rng.randrange(256), rst_n=0 if rng.random() < 0.005 else 1)
 
+    TALLY.report(dut, "taking random commands")
+    dut._log.info("5,000 random commands with idle gaps of up to 40 clocks, so the chip sleeps and wakes")
+    for _ in range(5000):
+        await step(dut, model, rng.randrange(256), rng.randrange(256))
+        for _ in range(rng.choice((0, 0, 1, 3, 9, 11, 12, 13, 25, 40))):
+            # no command and no clear (command 0, or 7 which does nothing); data, bank and byte still change
+            await step(dut, model, rng.randrange(256), (rng.randrange(256) & 0x78) | rng.choice((0x00, 0x83)))
+    TALLY.report(dut, "taking a command now and then")
     assert int(dut.uio_oe.value) == 0

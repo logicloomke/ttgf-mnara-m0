@@ -24,6 +24,11 @@ Then run:
 make -B GATES=yes
 ```
 
+In the gate-level simulation the netlist's register and clock-gate cells are swapped for the stand-ins
+in [gl_cells.v](gl_cells.v), which change their outputs one time unit after the clock edge. The library's
+own register models change in zero time, which is not safe with a gated clock. Every other cell is the
+library's own model, and the wiring is the built netlist's.
+
 If you wish to save the waveform in VCD format instead of FST format, edit tb.v to use `$dumpfile("tb.vcd");` and then run:
 
 ```sh

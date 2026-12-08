@@ -49,6 +49,12 @@ clocks:
 - of two learns for the same bank presented one or two clocks apart, only the later takes effect. Three
   clocks apart, both do.
 
+The chip sleeps when it has no work. Only the 34 registers that watch the pins are clocked all the time.
+Every other register gets its clock through one gate. The gate opens when a command, a clear or a reset
+has been read from the pins, and closes eleven clocks after the last one, when everything on its way has
+landed. An idle chip so delivers about 2% of its registers' clock edges. A sleeping chip answers the next
+command exactly as an awake one does: none of the timing above changes.
+
 The chip reads its input pins on the falling edge of the clock, half a clock before step 1. Change the
 pins on the rising edge or shortly after it.
 

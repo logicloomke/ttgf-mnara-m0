@@ -14,6 +14,7 @@ layers can be trained with a host's help.
   checks in [test/test_engine_model.py](test/test_engine_model.py)
 - The test that runs the design against the model: [test/test.py](test/test.py)
 
-The clock is 50 MHz. The work is split into ten short steps so that each fits in one clock.
+The clock is 50 MHz. The work is split into ten short steps so that each fits in one clock. With no
+command to carry out the chip sleeps: the clock is stopped for all but the 34 registers that watch the pins.
 
 Made by LogicLoom Limited, Kenya.
