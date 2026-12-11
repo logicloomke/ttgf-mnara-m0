@@ -1,7 +1,7 @@
 # Constraints for place and route only. The same as the flow's own file, but with a
 # shorter clock, so that cells are sized with room to spare. The chip is still
 # checked against the real 20 ns clock at the end.
-set pnr_period 12
+set pnr_period 9
 puts "\[INFO] Place and route against a $pnr_period ns clock (sign-off uses $::env(CLOCK_PERIOD) ns)"
 
 set clock_port __VIRTUAL_CLK__

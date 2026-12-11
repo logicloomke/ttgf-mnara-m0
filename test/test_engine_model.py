@@ -2,7 +2,8 @@
 import random
 import unittest
 
-from engine_model import (BACK, BANKS, FIRE, HIDDEN, LANES, LEARN, LOAD_ACT, LOAD_WEIGHT, MASTER_MAX, MASTER_MIN,
+from engine_model import (ARM, CHECK, CHECKED, CLEAR_FLAGS, F_CAN_UNDO, F_INTER, F_LEARN, F_STORE, F_UNVER, FLIP, SEAL, TARGET,
+                          UNDONE, UNLEARN, WALK, BACK, BANKS, FIRE, HIDDEN, LANES, LEARN, LOAD_ACT, LOAD_WEIGHT, MASTER_MAX, MASTER_MIN,
                           LEARN_GAP, OUT_BANK, PROBE, SETTLE, XOR_CASES, Engine, back_data, dot_product, fire_and_read, layer,
                           learn_data, pass_back, pins, train, train_step, train_xor, vectors, xor_input,
                           xor_is_learned, xor_wanted)
@@ -430,6 +431,127 @@ class TwoLayers(unittest.TestCase):
         for bank in range(HIDDEN):
             self.assertEqual(e.masters[bank][2:7], [0] * 5)    # those inputs were always zero
         self.assertEqual(e.masters[OUT_BANK][HIDDEN + 1:], [0] * (LANES - HIDDEN - 1))
+
+
+class Checker(unittest.TestCase):
+    """The checker: signatures, checked learns, exact undo, and faults put in on purpose."""
+
+    def sealed(self, rng, big=False):
+        e = Engine()
+        e.step(0, 0, 0)
+        e.step(0, 0, 0)
+        weights = [rng.choice((-8, 7)) if big and rng.random() < 0.4 else rng.randrange(-8, 8) for _ in range(LANES)]
+        acts = rand(rng, LANES, -128, 128)
+        e.load(weights=weights, acts=acts, bank=1)
+        e.settle()
+        e.checker(SEAL, bank=1)
+        e.wait(WALK)
+        return e, acts
+
+    def test_the_signatures_are_the_two_sums(self):
+        rng = random.Random(1)
+        for _ in range(20):
+            e, _ = self.sealed(rng)
+            copies = e.masters[1]
+            self.assertEqual(e.signatures(1), (sum(copies), sum((LANES - i) * w for i, w in enumerate(copies))))
+            self.assertEqual(e.status(1) & 15, 2)                # bank 1 is the sealed one
+
+    def test_a_checked_learn_passes_and_can_be_undone_exactly(self):
+        rng = random.Random(2)
+        stopped = 0
+        for _ in range(300):
+            e, acts = self.sealed(rng, big=True)
+            before = list(e.masters[1])
+            error, rate = rng.randrange(-8, 8), rng.randrange(4)
+            e.step(learn_data(error, rate), pins(LEARN, bank=1))
+            e.wait(CHECKED)
+            after = [max(MASTER_MIN, min(MASTER_MAX, w + ((a * error) >> (2 * rate)))) for w, a in zip(before, acts)]
+            self.assertEqual(e.masters[1], after)
+            lost = sum(w + ((a * error) >> (2 * rate)) != n for w, a, n in zip(before, acts, after))
+            flags = e.status()
+            self.assertFalse(flags & (F_LEARN | F_STORE), flags)
+            if lost >= 2 or (flags & F_UNVER):                 # two copies at a stop: not checked, cannot be undone
+                self.assertTrue(flags & F_UNVER)
+                self.assertFalse(flags & F_CAN_UNDO)
+                continue
+            self.assertTrue(flags & F_CAN_UNDO, flags)
+            self.assertEqual(e.signatures(1), (sum(after), sum((LANES - i) * w for i, w in enumerate(after))))
+            stopped += lost
+            e.checker(UNLEARN)
+            e.wait(UNDONE)
+            self.assertEqual(e.masters[1], before)
+            self.assertEqual(e.signatures(1), (sum(before), sum((LANES - i) * w for i, w in enumerate(before))))
+        self.assertGreater(stopped, 20)                        # with a copy at a stop, many times
+
+    def test_every_fault_in_one_copy_of_a_learns_result_is_caught(self):
+        rng = random.Random(3)
+        caught = on_stop = 0
+        for _ in range(2000):
+            e, acts = self.sealed(rng, big=True)
+            before = list(e.masters[1])
+            error, rate, lane, bit = rng.randrange(-8, 8), rng.randrange(4), rng.randrange(LANES), rng.randrange(12)
+            e.checker(TARGET, lane)
+            e.checker(ARM, bit)
+            e.step(learn_data(error, rate), pins(LEARN, bank=1))
+            e.wait(CHECKED)
+            after = [max(MASTER_MIN, min(MASTER_MAX, w + ((a * error) >> (2 * rate)))) for w, a in zip(before, acts)]
+            self.assertNotEqual(e.masters[1], after)            # the fault is in
+            flags = e.status()
+            self.assertFalse(flags & F_CAN_UNDO, (flags, before, acts, error, rate, lane, bit))
+            if flags & F_UNVER:                                 # two copies at a stop: flagged as not checked
+                continue
+            self.assertTrue(flags & F_LEARN)
+            self.assertEqual(e.status(1) & 15, 0)                # and the seal is gone
+            caught += 1
+            on_stop += e.masters[1][lane] in (MASTER_MIN, MASTER_MAX)
+        self.assertGreater(caught, 1300)
+        self.assertGreater(on_stop, 4)                         # also when the fault left the copy on a stop
+
+    def test_a_flip_in_one_copy_or_two_never_passes_a_check(self):
+        rng = random.Random(4)
+        e, _ = self.sealed(rng)
+        for lane in range(LANES):
+            for bit in range(12):
+                e.checker(SEAL, bank=1)
+                e.wait(WALK)
+                e.checker(TARGET, lane)
+                e.checker(FLIP, bit, bank=1)
+                e.wait(8)
+                e.checker(CLEAR_FLAGS)
+                e.checker(CHECK, bank=1)
+                e.wait(WALK)
+                self.assertTrue(e.status() & F_STORE, (lane, bit))
+        for _ in range(200):                                    # two copies, any change to each
+            e.checker(SEAL, bank=1)
+            e.wait(WALK)
+            first, second = rng.sample(range(LANES), 2)
+            for lane in (first, second):
+                e.masters[1][lane] = rng.choice([w for w in range(MASTER_MIN, MASTER_MAX + 1) if w != e.masters[1][lane]])
+            e.checker(CLEAR_FLAGS)
+            e.checker(CHECK, bank=1)
+            e.wait(WALK)
+            self.assertTrue(e.status() & F_STORE, (first, second))
+
+    def test_a_clean_bank_passes_a_check_and_fires_do_not_disturb_it(self):
+        rng = random.Random(5)
+        e, _ = self.sealed(rng)
+        e.checker(CHECK, bank=1)
+        for _ in range(WALK):
+            e.step(0, pins(FIRE, bank=rng.randrange(BANKS)))
+        self.assertEqual(e.status() & (F_STORE | F_INTER), 0)
+        self.assertEqual(e.status(1) & 15, 2)
+
+    def test_a_command_that_needs_the_store_stops_the_checker(self):
+        rng = random.Random(6)
+        for command, data in ((PROBE, 3), (BACK, 0x13), (LOAD_ACT, 9), (LOAD_WEIGHT, 2), (LEARN, 1)):
+            e, _ = self.sealed(rng)
+            e.step(learn_data(1), pins(LEARN, bank=1))
+            e.wait(20)                                          # the check of that learn is under way
+            e.step(data, pins(command, bank=0))
+            e.wait(CHECKED)
+            self.assertTrue(e.status() & F_INTER, command)
+            self.assertEqual(e.status(1) & 15, 0, command)       # the bank being checked has lost its seal
+            self.assertFalse(e.status() & F_CAN_UNDO, command)
 
 
 if __name__ == "__main__":

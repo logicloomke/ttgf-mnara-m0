@@ -1,5 +1,6 @@
 // Mnara M0 tensor engine: multiply-and-add lanes, a banked weight store that can learn,
-// and an activation register.
+// an activation register, and a checker that seals a bank with two signatures, checks
+// every learn against them and can undo a learn exactly (see "the checker" below).
 //
 // RUNNING. The weight store holds BANKS sets of LANES weights. Activations are
 // streamed in. A `fire` multiplies every activation by its 4-bit weight from the
@@ -58,9 +59,11 @@
 // SLEEPING. Only the registers that watch the pins are clocked all the time. Every
 // other register gets its clock through one gate, which opens when a command, a
 // clear or a reset has been read from the pins and closes again once the command
-// has passed through every step. An idle chip clocks 34 of its registers.
-// Command 7 carries nothing out but keeps the gate open: a host that holds it
-// on the pins whenever it has no work has a chip that never sleeps.
+// has passed through every step, and stays open while the checker is at work. An idle
+// chip clocks 47 of its registers.
+// Command 7 with 0 in data[7:4] carries nothing out but keeps the gate open: a host
+// that holds it on the pins whenever it has no work has a chip that never sleeps.
+// With another value in data[7:4] it is a command for the checker.
 // The pins follow the Tiny Tapeout module template.
 //
 //   ui_in[7:0]   data. load weight: weight in [3:0]. load activation: all 8 bits.
@@ -167,7 +170,9 @@ module tt_um_mnara_engine #(
     reg       pin_clear;
     reg [1:0] pin_bank;
     reg       pin_reset;
+    reg [1:0] pin_show;
     always @(negedge clk) begin
+        pin_show    <= uio_in[4:3];
         pin_data    <= ui_in;
         pin_command <= {uio_in[7], uio_in[1:0]};
         pin_clear   <= uio_in[2];
@@ -181,16 +186,17 @@ module tt_um_mnara_engine #(
     // its way. The registers that only carry numbers from step to step need no reset.
     reg             reset_in;
     reg [BANKS-1:0] reset_bank;
-    reg             reset_acts, reset_way, reset_write, reset_sum;
+    reg             reset_acts, reset_way, reset_write, reset_sum, reset_ext;
     wire            gclk;                    // the gated clock (see "the clock" below)
     always @(posedge clk) reset_in <= pin_reset;
     always @(posedge gclk) begin : block1
         integer i, b;
-        reset_bank  <= {BANKS{reset_in}} ^ never[3:0];
+        reset_bank  <= {BANKS{reset_in}} ^ never[BANKS-1:0];
         reset_acts  <= reset_in ^ never[4];
         reset_way   <= reset_in ^ never[5];
         reset_write <= reset_in ^ never[6];
         reset_sum   <= reset_in ^ never[7];
+        reset_ext   <= reset_in;
     end
 
     // ------------------------------------------------------------------ step 1: the pins, stored
@@ -198,8 +204,12 @@ module tt_um_mnara_engine #(
     reg [2:0] in_command;
     reg       in_clear;
     reg [1:0] in_bank;
+    reg [1:0] in_show;
+    reg       in_reads;                      // the command is a probe or a back
     always @(posedge clk) begin : block2
         integer i, b;
+        in_reads   <= (pin_command == PROBE || pin_command == BACK) && !pin_clear;
+        in_show    <= pin_show;
         in_data    <= pin_data;
         in_command <= pin_command;
         in_clear   <= pin_clear;
@@ -218,7 +228,10 @@ module tt_um_mnara_engine #(
     localparam [3:0] LINGER = 4'd11;
     reg  [3:0] linger;
     wire wake  = reset_in || in_clear || (in_command != 3'd0);
-    wire awake = wake || (linger != 4'd0);
+    reg  w_busy;                             // the checker is at work (see "the checker")
+    reg  [LANES-1:0] rd_hot;                 // the lane it reads next, a bit for each lane
+    reg  [1:0] w_bank;                       // and the bank
+    wire awake = wake || (linger != 4'd0) || w_busy;
     always @(posedge clk) linger <= wake ? LINGER : (linger != 4'd0) ? linger - 4'd1 : 4'd0;
     mnara_clock_gate gate (.clk(clk), .enable(awake), .gated(gclk));
 
@@ -226,6 +239,7 @@ module tt_um_mnara_engine #(
     reg [7:0] data;
     reg [1:0] bank;
     reg       fire, probe, back, learn, loading;
+    reg       load_act, ext;                 // a load activation; command 7, which carries the checker's commands
     reg             clear_way, clear_low, clear_high;
     reg [LANES-1:0] fire_lane;            // fire, once for each lane
     reg [LANES-1:0] load_act_lane;        // load activation, once for each lane
@@ -240,6 +254,10 @@ module tt_um_mnara_engine #(
     wire is_probe = (in_command == PROBE) && !in_clear;
     wire is_back  = (in_command == BACK)  && !in_clear;
     wire is_learn = (in_command == LEARN);
+    // the checker reads master copies through the probe's read path, unless a probe or
+    // a back needs it on this clock (and then the checker stops: see "the checker")
+    wire       steal    = w_busy && !in_reads;
+    wire [1:0] sel_bank = steal ? w_bank  : in_bank;
     always @(posedge gclk) begin : block3
         integer i, b;
         data       <= in_data;
@@ -252,14 +270,16 @@ module tt_um_mnara_engine #(
         back       <= is_back;
         learn      <= is_learn;
         loading    <= (in_command == LOAD_WEIGHT);
+        load_act   <= (in_command == LOAD_ACT);
+        ext        <= (in_command == 3'd7);
         fire_lane     <= {LANES{is_fire}} ^ never;
         load_act_lane <= {LANES{in_command == LOAD_ACT}} ^ never;
         for (b = 0; b < BANKS; b = b + 1) begin
-            chosen_bank[b] <= in_bank == b;
+            chosen_bank[b] <= sel_bank == b;
             for (i = 0; i < LANES; i = i + 1) begin
                 load_weight_lane[LANES*b + i] <= ((in_command == LOAD_WEIGHT) && in_bank == b) ^ never[i];
                 chosen_lane[LANES*b + i]      <= (in_bank == b) ^ never[i];
-                slot_bank[LANES*b + i]        <= (in_data[2:0] == i) ^ never[b];
+                slot_bank[LANES*b + i]        <= (steal ? rd_hot[i] : (in_data[2:0] == i)) ^ never[b];
             end
         end
         // a learn multiplies every activation by its error. A back multiplies one
@@ -324,6 +344,9 @@ module tt_um_mnara_engine #(
 
     // what a learn will write: its sums, stopped at the largest and smallest values
     reg [BW-1:0] stopped;
+    reg  [LANES-1:0] q_en;                   // the checker writes this lane's master copy, on the next clock
+    wire [LANES-1:0] q_go;                   // asked for now: q_en's next value
+    wire [MW-1:0]    q_val;                  //         and the value to write
     always @* begin : block5
         integer i, b;
         for (i = 0; i < LANES; i = i + 1) begin
@@ -489,9 +512,13 @@ module tt_um_mnara_engine #(
         if (probe4) products[11:0] <= carried;
         pairs     <= pairs_next;
         changes6  <= changes_next;
-        changes7  <= changes6;
         fours     <= fours_next;
-        read7     <= read_next;
+        // the checker writes a master copy the way a learn does: its value goes through
+        // step 8's add in place of the copy read, plus nothing, so no choice follows the add
+        for (i = 0; i < LANES; i = i + 1) begin
+            read7[MW*i +: MW]    <= q_go[i] ? q_val : read_next[MW*i +: MW];
+            changes7[12*i +: 12] <= q_go[i] ? 12'd0 : changes6[12*i +: 12];
+        end
         total     <= total_next;
         summed    <= summed_next;
         lbank4 <= lbank3;  rate4 <= rate3;
@@ -509,8 +536,10 @@ module tt_um_mnara_engine #(
     end
 
     // the learn on its way
+    reg write_any;                           // a learn writes on the next clock
     always @(posedge gclk) begin : block11
         integer i, b;
+        write_any <= !reset_write && learn7 && !lost7;
         if (reset_way) begin
             learn3 <= 1'b0;  learn4 <= 1'b0;  learn5 <= 1'b0;  learn6 <= 1'b0;  learn7 <= 1'b0;
         end else begin
@@ -522,7 +551,8 @@ module tt_um_mnara_engine #(
         end
         for (b = 0; b < BANKS; b = b + 1)
             for (i = 0; i < LANES; i = i + 1)
-                write_lane[LANES*b + i] <= (!reset_write && learn7 && !lost7 && lbank7 == b) ^ never[i];
+                write_lane[LANES*b + i] <= (!reset_write && ((learn7 && !lost7 && lbank7 == b)
+                                                             || (q_en[i] && w_bank == b))) ^ never[i];
     end
 
     // the fire, probe or back on its way. A clear drops every one of them
@@ -566,10 +596,353 @@ module tt_um_mnara_engine #(
         end
     end
 
+
+    // ------------------------------------------------------------------ the checker
+    // One bank at a time can be SEALED: the chip adds up its eight master copies two
+    // ways and keeps the two totals as the bank's signatures:
+    //     sig0 = W0 + W1 + ... + W7          sig1 = 8*W0 + 7*W1 + ... + 1*W7
+    // From then on every learn for that bank is checked. The checker walks the eight
+    // lanes one a clock, reading each copy through the probe's read path, works the
+    // learn's change d out again with a multiplier of its own, and takes W - d (what
+    // each copy was before the learn, unless the copy stopped at its largest or
+    // smallest value and something was thrown away) from the signatures:
+    //     T0 = sig0 - sum(W - d)             T1 = sig1 - weighted sum(W - d)
+    // Both must come to 0. If exactly one copy sits at a stop, T0 is what that stop
+    // threw away (so its sign must point past the stop), and T1 must be T0 times that
+    // lane's weight in sig1 (8 for lane 0 down to 1 for lane 7): so the signatures both check the learn and give back
+    // what it lost. Two or more copies at a stop cannot be told apart with two
+    // signatures: the learn is marked as not checked. A second walk then adds up the
+    // copies as they stand, for the new signatures. A learn found wrong removes the
+    // seal and leaves T0 and T1 to be read.
+    //
+    // A checked learn can be UNDONE exactly: a walk writes W - d back, the lost amount
+    // is added to the lane that stopped, and a last walk takes the signatures again.
+    //
+    // CHECK compares the sealed bank with its signatures (any fault in one or two copies
+    // changes at least one of them). FLIP turns over one bit of one copy without
+    // telling the signatures, and ARM does the same to the result of the next checked
+    // learn, so that the checks can be measured on the chip itself.
+    //
+    // The checker's commands are command 7 with a code in the top half of the data:
+    //   1 seal the bank            2 check the bank        3 undo the last learn
+    //   4 flip bit data[3:0] of the target lane of the bank
+    //   5 target lane = data[2:0]  6 view = data[1:0]      7 arm bit data[3:0]
+    //   8 clear the flags          0 and the rest: nothing (stay awake)
+    // A load, a learn, a probe or a back given while the checker is at work stops it,
+    // and a bank it was sealing, checking a learn of, or undoing loses its seal. A
+    // weight loaded into the sealed bank removes its seal. Fires do not disturb it.
+    //
+    // View 0 shows the sum and count as before. Views 1 to 3 show the checker:
+    //   view 1: flags; {0, lane at a stop, seal of each bank}; 0; {4'hA, 00, sig1[17:16]}
+    //   view 2: sig0 low, sig0 high, sig1 low, sig1 middle
+    //   view 3: T0 low, T0 high, T1 low, T1 high (after a check that found a fault)
+    // flags = {at work, can undo, refused, stopped, not checked, 0, learn wrong, bank wrong}
+    localparam [2:0] W_IDLE = 3'd0, W_SEAL = 3'd1, W_CHECK = 3'd2, W_VERIFY = 3'd3, W_UNDO = 3'd4,
+                     W_FLIP = 3'd5;
+    reg [2:0]  w_mode;
+    reg        w_pre;                     // waiting for the learn's write
+    reg [1:0]  w_ph;                      // 0 the walk that works the learn back, 1 the lane at a stop, 2 new signatures
+    reg [3:0]  w_t;
+    reg [1:0]  w_rate;
+    reg [3:0]  w_e, w_bit;
+    reg [2:0]  w_lane;                    // for a flip
+    reg        w_arm;
+    reg [1:0]  w_k;                       // copies found at a stop: 0, 1, or 2 for more
+    reg [2:0]  w_j;                       // the lane at a stop
+    reg        w_top;                     // and the stop: its largest value, or its smallest
+    reg        w_bad;                     // a copy sat at a stop that its change pointed away from
+    reg [11:0] w_c;                       // what the stop threw away
+    reg        w_ok;                      // the learn passed its check
+
+    reg        sealed;
+    reg [1:0]  seal_bank;
+    reg [15:0] sig0;
+    reg [17:0] sig1;
+    reg        jr_valid, jr_k1;           // the last checked learn can be undone; it had a copy at a stop
+    reg        f_store, f_learn, f_unver, f_refused, f_inter;
+    reg [1:0]  view;
+    reg        view_on;
+    reg [2:0]  target;
+    reg        armed;
+    reg [3:0]  arm_bit;
+
+    // the walk. Every signal that steers the numbers is first stored in a register of
+    // its own, so each step is: state, then steering register, then numbers.
+    // With t the walk's clock and lane L:  t = L    the lane is put in rd_hot
+    //   t = L+1  its slot is chosen, and its activation is multiplied
+    //   t = L+2  its copy is in aside_master, beside its change
+    //   t = L+3  W - d is in u               t = L+4  u is in x0
+    //   t = L+5  added into acc0             t = L+6  acc0 is in y
+    //   t = L+7  added into acc1.            The verdict is on t = 15.
+    // The two sums add on every clock: when nothing is passing, they add 0.
+    reg [9:0]  h_lo, h_hi;
+    reg [11:0] prod, u;
+    reg [11:0] x0;                        // what acc0 takes in next, and its carry in
+    reg        cx0;
+    reg [16:0] acc0;                      // T0, or a sum of copies
+    reg [18:0] y;                         // what acc1 takes in next, and its carry in
+    reg        cy;
+    reg [18:0] acc1;                      // T1, or a weighted sum of copies
+    reg [11:0] pb;                        // a copy with a bit turned over
+    reg [3:0]  by_r;                      // steering: what the multiplier multiplies by
+    reg        s_fix;                     //   u takes aside_master + w_c, for the lane that stopped
+    reg        s_x0, s_take;              //   x0 takes u, or its inverse
+    reg        s_y, s_ny;                 //   y takes acc0, or its inverse
+    reg        s_save0, s_save1;          //   the signatures take the sums
+    reg        s_clear, s_start;          //   the sums start from 0, or from the signatures
+
+    wire       two_part = (w_mode == W_VERIFY) || (w_mode == W_UNDO);
+    wire       in_walk  = (w_mode == W_SEAL) || (w_mode == W_CHECK) || (two_part && !w_pre && w_ph != 2'd1);
+    wire       fix_v    = (w_mode == W_VERIFY) && !w_pre && (w_ph == 2'd1);
+    wire       fix_u    = (w_mode == W_UNDO) && (w_ph == 2'd1);
+    wire       back_u   = (w_mode == W_UNDO) && (w_ph == 2'd0);
+    wire [2:0] rd_lane  = fix_u ? w_j : (w_mode == W_FLIP || w_pre) ? w_lane : w_t[2:0];
+    wire       taking   = (w_mode == W_CHECK) || (w_mode == W_VERIFY && w_ph == 2'd0);   // acc0 goes down
+    wire       v_u      = in_walk && (w_t >= 4'd3) && (w_t <= 4'd10);
+    wire       v_wr     = back_u && (w_t >= 4'd4) && (w_t <= 4'd11);
+    wire       v_y      = in_walk && (w_t >= 4'd5) && (w_t <= 4'd12);
+    wire       saving   = (w_mode == W_SEAL) || (two_part && !w_pre && w_ph == 2'd2);
+    wire [2:0] lane_u   = w_t[2:0] - 3'd3;
+    wire [2:0] lane_wr  = w_t[2:0] - 3'd4;
+
+    reg [7:0]  rd_act;
+    always @* begin : block15
+        integer i, b;
+        rd_act = 8'd0;
+        for (i = 0; i < LANES; i = i + 1)
+            rd_act = rd_act | (acts[8*i +: 8] & {8{rd_hot[i]}});
+    end
+
+    // its own multiplier, built like a lane's
+    wire [9:0] w_act10 = {{2{rd_act[7]}}, rd_act};
+    wire [9:0] w_twice = {w_act10[8:0], 1'b0};
+    wire [9:0] h_lo_next, h_hi_next;
+    mnara_add #(.W(10)) w_add_low (
+        .a(by_r[0] ? w_act10 : 10'd0), .b(by_r[1] ? w_twice : 10'd0), .cin(1'b0), .sum(h_lo_next), .cout());
+    mnara_add #(.W(10)) w_add_high (
+        .a(by_r[2] ? w_act10 : 10'd0), .b(by_r[3] ? ~w_twice : 10'h3FF), .cin(1'b1), .sum(h_hi_next), .cout());
+    wire [11:0] prod_next;
+    mnara_add #(.W(12)) w_join (
+        .a({{2{h_lo[9]}}, h_lo}), .b({h_hi, 2'b00}), .cin(1'b0), .sum(prod_next), .cout());
+    wire [11:0] d_now = (w_rate == 2'd0) ? prod :
+                        (w_rate == 2'd1) ? {{2{prod[11]}}, prod[11:2]} :
+                        (w_rate == 2'd2) ? {{4{prod[11]}}, prod[11:4]} : {{6{prod[11]}}, prod[11:6]};
+    // W - d; or, for the lane that stopped in a learn being undone, W + what the stop threw away
+    wire [11:0] u_next;
+    mnara_add #(.W(12)) w_sub (.a(aside_master), .b(s_fix ? w_c : ~d_now), .cin(!s_fix), .sum(u_next), .cout());
+    wire [16:0] acc0_next;
+    mnara_add #(.W(17)) w_acc0 (.a(acc0), .b({{5{x0[11]}}, x0}), .cin(cx0), .sum(acc0_next), .cout());
+    wire [18:0] acc0_19 = {{2{acc0[16]}}, acc0};
+    wire [18:0] acc1_next;
+    mnara_add #(.W(19)) w_acc1 (.a(acc1), .b(y), .cin(cy), .sum(acc1_next), .cout());
+    // a walk that takes from the signatures starts from sig0, and from sig1 - 8*sig0
+    // because acc0 is added into acc1 eight times
+    wire [16:0] start0 = {sig0[15], sig0};
+    wire [18:0] start1;
+    mnara_add #(.W(19)) w_start (.a({sig1[17], sig1}), .b(~{sig0, 3'b000}), .cin(1'b1), .sum(start1), .cout());
+
+    wire [11:0] flip_mask = (w_bit < 4'd12) ? (12'd1 << w_bit) : 12'd0;
+    // what the checker writes: asked for here, in q_en a clock later, written a clock after that
+    wire       ask      = (w_mode == W_FLIP && w_t == 4'd4) || (w_pre && w_t == 4'd9 && w_arm)
+                          || v_wr || (fix_u && w_t == 4'd4);
+    wire [2:0] ask_lane = back_u ? lane_wr : fix_u ? w_j : w_lane;
+    assign q_go  = {LANES{ask && !reset_ext}} & ({{(LANES-1){1'b0}}, 1'b1} << ask_lane);
+    assign q_val = (back_u || fix_u) ? u : pb;
+
+    wire       changing     = learn || loading || load_act;     // a command that changes a store
+    wire       disturb      = changing || probe || back;        // or needs the read path
+    wire       learn_on_way = learn3 || learn4 || learn5 || learn6 || learn7 || write_any;
+    wire [3:0] op           = data[7:4];
+    wire       on_seal      = sealed && (bank == seal_bank);
+    wire       at_stop      = (aside_master == 12'h7FF) || (aside_master == 12'h800);
+    wire       z0           = (acc0 == 17'd0);
+    wire       z1           = (acc1 == 19'd0);
+
+    always @(posedge gclk) begin : block16
+        integer i, b;
+        // the steering registers, each from the state as it stands
+        for (i = 0; i < LANES; i = i + 1) rd_hot[i] <= (rd_lane == i);
+        by_r   <= (two_part && w_ph == 2'd0) ? w_e : 4'd0;
+        s_fix  <= fix_u;
+        s_take <= taking;
+        // the walk's numbers move on every clock
+        h_lo <= h_lo_next;  h_hi <= h_hi_next;
+        prod <= prod_next;
+        u    <= u_next;
+        x0   <= !s_x0 ? 12'd0 : s_take ? ~u : u;
+        cx0  <= s_x0 && s_take;
+        acc0 <= s_clear ? 17'd0 : s_start ? start0 : acc0_next;
+        // after a walk with one copy at a stop, T0 is taken from T1 once for each lane
+        // from the stopped one to the last
+        y    <= s_y ? acc0_19 : s_ny ? ~acc0_19 : 19'd0;
+        cy   <= !s_y && s_ny;
+        acc1 <= s_clear ? 19'd0 : s_start ? start1 : acc1_next;
+        pb   <= aside_master ^ flip_mask;
+
+        if (reset_ext) begin
+            w_mode <= W_IDLE;  w_busy <= 1'b0;  w_pre <= 1'b0;  w_ph <= 2'd0;  w_t <= 4'd0;
+            w_k <= 2'd0;  w_j <= 3'd0;  w_top <= 1'b0;  w_bad <= 1'b0;  w_ok <= 1'b0;
+            w_bank <= 2'd0;  w_rate <= 2'd0;  w_e <= 4'd0;  w_bit <= 4'd0;  w_lane <= 3'd0;  w_arm <= 1'b0;
+            w_c <= 12'd0;  jr_k1 <= 1'b0;
+            sealed <= 1'b0;  seal_bank <= 2'd0;  sig0 <= 16'd0;  sig1 <= 18'd0;
+            jr_valid <= 1'b0;
+            f_store <= 1'b0;  f_learn <= 1'b0;  f_unver <= 1'b0;  f_refused <= 1'b0;  f_inter <= 1'b0;
+            view <= 2'd0;  view_on <= 1'b0;  target <= 3'd0;  armed <= 1'b0;  arm_bit <= 4'd0;
+            q_en <= {LANES{1'b0}};
+            s_x0 <= 1'b0;  s_y <= 1'b0;  s_ny <= 1'b0;  s_save0 <= 1'b0;  s_save1 <= 1'b0;
+            s_clear <= 1'b1;  s_start <= 1'b0;
+        end else begin
+            q_en <= q_go;
+            s_x0    <= v_u;
+            s_y     <= v_y;
+            s_ny    <= fix_v && !w_t[3];
+            s_save0 <= saving && (w_t == 4'd14) && !disturb;
+            s_save1 <= saving && (w_t == 4'd14) && !disturb;
+            s_clear <= 1'b0;
+            s_start <= 1'b0;
+            if (s_save0) sig0 <= acc0[15:0];
+            if (s_save1) sig1 <= acc1[17:0];
+
+            if (ext && op == 4'd5) target <= data[2:0];
+            if (ext && op == 4'd6) begin view <= data[1:0]; view_on <= |data[1:0]; end
+            if (ext && op == 4'd7) begin armed <= 1'b1; arm_bit <= data[3:0]; end
+            if (ext && op == 4'd8) begin
+                f_store <= 1'b0;  f_learn <= 1'b0;  f_unver <= 1'b0;  f_refused <= 1'b0;  f_inter <= 1'b0;
+            end
+            if (loading && on_seal) sealed <= 1'b0;
+            if (changing) jr_valid <= 1'b0;
+
+            if (w_mode != W_IDLE) begin
+                w_t <= w_t + 4'd1;
+                if (v_u && w_mode == W_VERIFY && w_ph == 2'd0 && at_stop) begin
+                    w_k <= w_k[1] ? 2'd2 : w_k + 2'd1;
+                    w_j <= lane_u;
+                    w_top <= !aside_master[11];
+                    // no learn leaves a copy at a stop that it moved away from
+                    if (aside_master[11] ? (!d_now[11] && d_now != 12'd0) : d_now[11]) w_bad <= 1'b1;
+                end
+                if (disturb) begin
+                    // stopped by a load, a learn, a probe or a back
+                    w_mode <= W_IDLE;  w_busy <= 1'b0;  w_pre <= 1'b0;
+                    f_inter <= 1'b1;
+                    if (w_mode == W_SEAL || w_mode == W_VERIFY || w_mode == W_UNDO) sealed <= 1'b0;
+                    if ((learn || loading) && on_seal) sealed <= 1'b0;
+                end else begin
+                    if (ext && op >= 4'd1 && op <= 4'd4) f_refused <= 1'b1;
+                    if (w_mode == W_FLIP) begin
+                        if (w_t == 4'd4) begin w_mode <= W_IDLE; w_busy <= 1'b0; end
+                    end else if (w_pre) begin
+                        if (w_t == 4'd9) begin
+                            w_pre <= 1'b0;  w_t <= 4'd0;  s_start <= 1'b1;
+                        end
+                    end else if (fix_v) begin
+                        // T1 less T0 once for each lane from the stopped one to the last must be 0.
+                        // And a stop only ever throws away an amount that pointed past it: T0 must
+                        // not be negative at the largest value, nor positive at the smallest
+                        if (w_t == 4'd10) begin
+                            if (z1 && (w_top ? !acc0[16] : (acc0[16] || z0))) begin
+                                w_ok <= 1'b1;  jr_k1 <= 1'b1;  w_c <= acc0[11:0];
+                                w_ph <= 2'd2;  w_t <= 4'd0;  s_clear <= 1'b1;
+                            end else begin
+                                f_learn <= 1'b1;  sealed <= 1'b0;
+                                w_mode <= W_IDLE;  w_busy <= 1'b0;
+                            end
+                        end
+                    end else if (fix_u) begin
+                        if (w_t == 4'd4) begin w_ph <= 2'd2;  w_t <= 4'd0;  s_clear <= 1'b1; end
+                    end else if (w_t == 4'd15) begin
+                        w_mode <= W_IDLE;  w_busy <= 1'b0;
+                        case (w_mode)
+                            W_SEAL: begin
+                                sealed <= 1'b1;  seal_bank <= w_bank;
+                            end
+                            W_CHECK: if (!(z0 && z1)) f_store <= 1'b1;
+                            W_UNDO: begin
+                                if (w_ph == 2'd0) begin
+                                    w_mode <= W_UNDO;  w_busy <= 1'b1;  w_t <= 4'd0;
+                                    w_ph <= jr_k1 ? 2'd1 : 2'd2;
+                                    s_clear <= 1'b1;
+                                end
+                            end
+                            default: begin                            // W_VERIFY
+                                if (w_ph == 2'd2) begin
+                                    if (w_ok) jr_valid <= 1'b1;
+                                end else if (w_bad) begin
+                                    f_learn <= 1'b1;  sealed <= 1'b0;
+                                end else if (w_k == 2'd1) begin
+                                    w_mode <= W_VERIFY;  w_busy <= 1'b1;  w_ph <= 2'd1;  w_t <= {1'b0, w_j};
+                                end else if (w_k == 2'd0 && !(z0 && z1)) begin
+                                    f_learn <= 1'b1;  sealed <= 1'b0;
+                                end else begin
+                                    if (w_k[1]) f_unver <= 1'b1;
+                                    else begin w_ok <= 1'b1; jr_k1 <= 1'b0; end
+                                    w_mode <= W_VERIFY;  w_busy <= 1'b1;  w_ph <= 2'd2;  w_t <= 4'd0;
+                                    s_clear <= 1'b1;
+                                end
+                            end
+                        endcase
+                    end
+                end
+            end else begin
+                w_t <= 4'd0;
+                if (learn && on_seal) begin
+                    // a learn for the sealed bank: wait for its write, then check it
+                    w_mode <= W_VERIFY;  w_busy <= 1'b1;  w_pre <= 1'b1;  w_ph <= 2'd0;
+                    w_k <= 2'd0;  w_bad <= 1'b0;  w_ok <= 1'b0;
+                    w_bank <= bank;  w_e <= data[3:0];  w_rate <= data[5:4];
+                    w_arm <= armed;  w_bit <= arm_bit;  w_lane <= target;  armed <= 1'b0;
+                end else if (ext && (op == 4'd1 || (op == 4'd2 && on_seal))) begin
+                    w_mode <= (op == 4'd1) ? W_SEAL : W_CHECK;  w_busy <= 1'b1;  w_pre <= 1'b0;  w_ph <= 2'd0;
+                    w_bank <= bank;
+                    s_clear <= (op == 4'd1);  s_start <= (op != 4'd1);
+                    if (op == 4'd1) begin sealed <= 1'b0; jr_valid <= 1'b0; end
+                end else if (ext && op == 4'd3 && jr_valid) begin
+                    w_mode <= W_UNDO;  w_busy <= 1'b1;  w_pre <= 1'b0;  w_ph <= 2'd0;
+                    w_bank <= seal_bank;
+                    jr_valid <= 1'b0;
+                end else if (ext && op == 4'd4 && !learn_on_way) begin
+                    w_mode <= W_FLIP;  w_busy <= 1'b1;  w_pre <= 1'b0;
+                    w_bank <= bank;  w_lane <= target;  w_bit <= data[3:0];
+                    jr_valid <= 1'b0;
+                end else if (ext && op >= 4'd2 && op <= 4'd4)
+                    f_refused <= 1'b1;
+            end
+        end
+    end
+
+    // what the checker shows. This register is clocked all the time, so it can be read
+    // while the rest of the chip sleeps.
+    wire [3:0] seals = sealed ? (4'd1 << seal_bank) : 4'd0;
+    reg [7:0] ext_next;
+    always @* begin
+        case ({view, in_show})
+            4'b0100: ext_next = {w_busy, jr_valid, f_refused, f_inter, f_unver, 1'b0, f_learn, f_store};
+            4'b0101: ext_next = {1'b0, w_j, seals};
+            4'b0111: ext_next = {4'hA, 2'b00, sig1[17:16]};
+            4'b1000: ext_next = sig0[7:0];
+            4'b1001: ext_next = sig0[15:8];
+            4'b1010: ext_next = sig1[7:0];
+            4'b1011: ext_next = sig1[15:8];
+            4'b1100: ext_next = acc0[7:0];
+            4'b1101: ext_next = acc0[15:8];
+            4'b1110: ext_next = acc1[7:0];
+            4'b1111: ext_next = acc1[15:8];
+            default: ext_next = 8'd0;
+        endcase
+    end
+    reg [7:0] ext_byte;
+    always @(posedge clk) ext_byte <= ext_next;
+
+    // the view is chosen on the registers' side, so the path from the pins that pick
+    // the byte is as short as it was
     wire [23:0] sum = {high, low};
-    assign uo_out = (show == 2'd0) ? sum[7:0]   :
-                    (show == 2'd1) ? sum[15:8]  :
-                    (show == 2'd2) ? sum[23:16] : count;
+    wire [7:0] byte0 = view_on ? ext_byte : sum[7:0];
+    wire [7:0] byte1 = view_on ? ext_byte : sum[15:8];
+    wire [7:0] byte2 = view_on ? ext_byte : sum[23:16];
+    wire [7:0] byte3 = view_on ? ext_byte : count;
+    assign uo_out = (show == 2'd0) ? byte0 :
+                    (show == 2'd1) ? byte1 :
+                    (show == 2'd2) ? byte2 : byte3;
 
     assign uio_out = 8'd0;
     assign uio_oe  = 8'd0;

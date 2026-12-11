@@ -1,7 +1,8 @@
 {
   "RUN_POST_GRT_DESIGN_REPAIR": 1,
   "//": "Delay cells are several times slower than buffers in the slow corner: keep them out",
-  "EXTRA_EXCLUDED_CELLS": ["gf180mcu_fd_sc_mcu7t5v0__dly*"],
+  "//": "clkbuf_3 is kept out too: Magic misreads its library layout and writes a false shape about 16 um away in the outline (LEF), which failed the precheck when one sat near the top edge.",
+  "EXTRA_EXCLUDED_CELLS": ["gf180mcu_fd_sc_mcu7t5v0__dly*", "gf180mcu_fd_sc_mcu7t5v0__clkbuf_3"],
   "//": "Place and route against a shorter clock than the 20 ns the chip is checked at (see pnr.sdc)",
   "PNR_SDC_FILE": "dir::pnr.sdc",
   "//": "The final timing check uses the real 20 ns clock (see signoff.sdc)",
@@ -21,7 +22,10 @@
 
   "//": "PL_TARGET_DENSITY_PCT - You can increase this if Global Placement fails with error GPL-0302.",
   "//": "Users have reported that values up to 80 worked well for them.",
-  "PL_TARGET_DENSITY_PCT": 60,
+  "PL_TARGET_DENSITY_PCT": 64,
+
+  "//": "Place with timing in mind, so the slow paths' cells sit close together (the template leaves this off).",
+  "PL_TIMING_DRIVEN": true,
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
