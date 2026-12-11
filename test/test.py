@@ -15,7 +15,8 @@ from engine_model import (BACK, BANKS, FIRE, HIDDEN, HIDDEN_BIAS, HIDDEN_RATE, L
                           xor_start, xor_wanted)
 
 
-# Only the registers that watch the pins are clocked all the time; every other
+# Only the registers that watch the pins, count the gate's clocks and hold the
+# checker's display are clocked all the time; every other
 # register is behind one clock gate. Used to tally what share of register clock
 # edges the chip actually delivers. Both counts are from the finished layout.
 PLAIN_REGISTERS = 47

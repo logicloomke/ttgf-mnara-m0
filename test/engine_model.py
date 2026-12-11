@@ -19,8 +19,9 @@ The engine works in short steps, one a clock, so that every step fits in 20 ns o
     10 the high 12 bits of the running sum are updated and a fire is counted
 
 So a fire's, back's or probe's result is complete nine clocks after it is presented,
-and a learn's new weights are in place eight clocks after. Only the byte selector
-acts at once. Commands may be given on every clock.
+and a learn's new weights are in place eight clocks after. In view 0 the byte selector
+acts at once; in the checker's views it shows the byte chosen on the clock before.
+Commands may be given on every clock.
 
 Each weight is a 12-bit master copy. Running uses its top 4 bits. Learning moves the
 master copy by activation x error / 4^rate, so small steps add up below the 4 bits
@@ -48,7 +49,7 @@ from types import SimpleNamespace
 from mac_model import signed
 
 IDLE, LOAD_WEIGHT, LOAD_ACT, FIRE, LEARN, PROBE, BACK = range(7)
-EXT = 7                           # stay awake; with a code in the top half of the data, a checker command
+EXT = 7                           # stay awake; with code 1 to 8 in the top half of the data, a checker command
 SEAL, CHECK, UNLEARN, FLIP, TARGET, VIEW, ARM, CLEAR_FLAGS = range(1, 9)
 W_IDLE, W_SEAL, W_CHECK, W_VERIFY, W_UNDO, W_FLIP = range(6)
 F_STORE, F_LEARN, F_UNDO, F_UNVER, F_INTER, F_REFUSED, F_CAN_UNDO, F_BUSY = (1 << n for n in range(8))

@@ -76,24 +76,31 @@ clocks:
 - of two learns for the same bank presented one or two clocks apart, only the later takes effect. Three
   clocks apart, both do.
 
-The chip sleeps when it has no work. Only the 47 registers that watch the pins are clocked all the time.
-Every other register gets its clock through one gate. The gate opens when a command, a clear or a reset
-has been read from the pins, and closes eleven clocks after the last one, when everything on its way has
-landed. It also stays open while the checker is at work. An idle chip so delivers about 3% of its registers' clock edges. A sleeping chip answers the next
-command exactly as an awake one does: none of the timing above changes. Command 7 with 0 in the
-top half of the data carries nothing out but keeps the gate open, so a host that puts 7 on the command pins
-and 0 on the data pins whenever it has no work has a chip that never sleeps.
+The chip sleeps when it has no work. Only 47 registers are clocked all the time: those that watch the
+pins, count the gate's clocks and hold the checker's display. Every other register gets its clock through
+one gate. The gate opens when a command, a clear or a reset has been read from the pins, and stays open
+for twelve clocks after the last one was on the pins, by when everything on its way has landed. It also
+stays open while the checker is at work. An idle chip so delivers about 2.5% of its registers' clock edges.
+A sleeping chip answers the next command exactly as an awake one does: none of the timing above changes.
+
+Command 7 with 0 in the top half of the data carries nothing out but keeps the gate open, so a host that
+puts 7 on the command pins and 0 on the data pins whenever it has no work has a chip that never sleeps.
+Codes 1 to 8 in the top half make command 7 a checker command (below), and 9 to 15 do nothing, as 0 does.
+Undo (3) and flip (4) rewrite master copies and arm (7) changes the next checked learn, so keep the top
+half at 0 when command 7 is only meant to keep the chip awake.
 
 Reset is read from its pin like a command and needs the clock running. Holding `rst_n` low over one
-falling clock edge is enough, from power-up too. The stores, the sum and the count read zero from the
-third clock after that, and until then the outputs still show the old sum. A command given while `rst_n`
-is low is lost; one given on the next clock is carried out as usual.
+falling clock edge is enough, from power-up too. The stores, the sum and the count read zero, and the
+view is back to 0, from the second clock after the one on which `rst_n` is low (counted as a fire's nine
+clocks are); until then the reset has no effect. A command given while `rst_n` is low is lost; one given
+on the next clock is carried out as usual.
 
 The chip reads its input pins on the falling edge of the clock, half a clock before step 1. Change the
 pins on the rising edge or shortly after it.
 
 Between the ninth and tenth step the low half of the sum is new and the high half is not, so read the sum
-only once the nine clocks have passed. Only the byte selector acts at once.
+only once the nine clocks have passed. In view 0 (the sum and count, the view after a reset) the byte
+selector acts at once; in the checker's views (below) it lags by a clock.
 
 It is a small test of the arithmetic used by the Mnara M1 chip concept: 4-bit stored weights times 8-bit
 activations, with fuller-precision copies kept for training.
@@ -101,7 +108,7 @@ activations, with fuller-precision copies kept for training.
 | Pins | Use |
 | --- | --- |
 | `ui_in[7:0]` | Data. Load weight: weight in the low 4 bits. Load activation: all 8 bits. Learn: error in bits 3:0, rate in bits 5:4. Probe: lane in bits 2:0. Back: lane in bits 2:0, error in bits 7:4 |
-| `uio_in[7]`, `uio_in[1:0]` | Command: 0 idle, 1 load weight, 2 load activation, 3 fire, 4 learn, 5 probe, 6 back, 7 a command for the checker, chosen by `ui_in[7:4]` (with 0 there nothing is carried out and the clock is kept on) |
+| `uio_in[7]`, `uio_in[1:0]` | Command: 0 idle, 1 load weight, 2 load activation, 3 fire, 4 learn, 5 probe, 6 back, 7 a command for the checker, chosen by `ui_in[7:4]` (codes 1 to 8; with 0 or 9 to 15 nothing is carried out and the clock is kept on) |
 | `uio_in[2]` | Clear the sum and the count, and drop every fire, back or probe that has not landed. Weights and activations are kept |
 | `uio_in[4:3]` | Byte shown on the outputs: 0 sum[7:0], 1 sum[15:8], 2 sum[23:16], 3 fire count |
 | `uio_in[6:5]` | Weight bank, used by load weight, fire, learn, probe and back, and by seal, check and flip |
@@ -117,7 +124,7 @@ The checker's commands are command 7 with a code in `ui_in[7:4]`:
 | Code | Command |
 | --- | --- |
 | 1 | Seal the bank on `uio_in[6:5]`: take its two signatures. Any earlier seal is dropped |
-| 2 | Check the sealed bank against its signatures |
+| 2 | Check the bank on `uio_in[6:5]`, which must be the sealed bank, against its signatures |
 | 3 | Undo the last checked learn |
 | 4 | Flip bit `ui_in[3:0]` (0 to 11) of the target lane's master copy in the bank on `uio_in[6:5]` |
 | 5 | Set the target lane to `ui_in[2:0]` |
@@ -126,14 +133,20 @@ The checker's commands are command 7 with a code in `ui_in[7:4]`:
 | 8 | Clear the flags |
 
 The checker reads the copies through the probe's read path, one a clock. Seal and check take 19 clocks, a
-flip 8, a checked learn up to 62 and an undo up to 46, counted from the command. A fire may be given at any
-time. A load, a learn, a probe or a back given while the checker is at work stops it and raises the
-"stopped" flag, and a bank it was sealing, checking a learn of, or undoing loses its seal. A weight loaded
-into the sealed bank removes its seal. A seal, check, undo or flip given while the checker is at work is
-refused, and so is a check or an undo with nothing to act on.
+flip 8, a checked learn up to 62 and an undo up to 46, counted from the command. These are safe waits;
+the "at work" flag may clear well before them. With view 1 chosen, that flag shows from the third clock
+after a command, like any view byte, so do not poll it sooner. A fire may be given at any time. A load, a
+learn, a probe or a back given while the checker is at work stops it and raises the "stopped" flag, and a
+bank it was sealing, checking a learn of, or undoing loses its seal. A weight loaded into the sealed bank
+removes its seal. A seal, check, undo or flip given while the checker is at work is refused, and so is a
+check or an undo with nothing to act on. Give a seal four or more clocks after a learn for the same bank;
+one given sooner may take the signatures of a mix of old and new copies.
 
-With a view chosen, `uo_out` shows the checker in place of the sum, four clocks after the view command.
-`uio_in[4:3]` picks the byte as before:
+With view 1, 2 or 3 chosen, `uo_out` shows the checker from the third clock after the view command. Until
+then it shows what it showed before, except that on the second clock, coming from view 0, it reads 0. After
+view 0 is chosen again the sum shows from the second clock. In views 1 to 3 the byte shown is the one
+`uio_in[4:3]` chose on the clock before, so set the selector one clock before the clock you read on; in
+view 0 it acts at once:
 
 | View | Byte 0 | Byte 1 | Byte 2 | Byte 3 |
 | --- | --- | --- | --- | --- |
@@ -144,6 +157,8 @@ With a view chosen, `uo_out` shows the checker in place of the sum, four clocks 
 The flags, from bit 7 down: at work, the last learn can be undone, a command was refused, stopped, a learn
 was not checked, 0, a learn was wrong, the bank does not match its signatures. View 3 holds T0 and T1 after
 a learn found wrong with no copy at a stop, or after a check that failed, until the checker's next walk.
+The signatures, T0 and T1 are signed (two's complement). T1 has more bits than view 3 shows; the 16 it
+shows hold it exactly when only one copy is wrong.
 
 ## How to test
 
@@ -157,15 +172,16 @@ Running:
    read it, low byte first.
 
 On a new chip, start with a slow clock or single steps and work up to 50 MHz. If a result is ever wrong
-after the chip has been idle, hold command 7 instead of 0 between commands and try again: that tells a
-fault in the sleeping from a fault in the arithmetic.
+after the chip has been idle, try again holding command 7 (with 0 on the data pins) between commands
+instead of command 0: that tells a fault in the sleeping from a fault in the arithmetic.
 
 After a reset, with only the weights 3, -1, 7, -8 and the activations -77, 5, 127, -128 loaded in that order
 (the other four slots stay zero), the last value loaded sits in slot 0 and the sum is
 -8·-128 + 7·127 + -1·5 + 3·-77 = 1677, so the outputs read 0x8D, 0x06, 0x00.
 
 In the three recipes below, wait nine clocks after a fire, back or probe before reading the sum, and eight
-clocks after a learn before the next command.
+clocks after a learn before the next command. Give the clear on a clock before the fire: a clear drops
+every fire that has not yet landed, one given on the same clock too.
 
 Training a bank to copy a set of weights it is never shown:
 
@@ -184,7 +200,8 @@ Training two layers on a task one layer cannot learn, telling whether two inputs
 2. Pick two inputs, each -100 or 100. Load them as activations in lanes 0 and 1, with 127 in lane 7.
 3. Clear, fire and read each hidden bank. Divide a positive sum by 8 and a negative one by 32, rounding
    down, and clip the result to -128 to 127. Those are the three hidden values.
-4. Load the hidden values in lanes 0 to 2 with 64 in lane 3. Clear, fire bank 3 and read the answer.
+4. Load the hidden values in lanes 0 to 2, 64 in lane 3 and 0 in lanes 4 to 7. Clear, fire bank 3 and
+   read the answer.
 5. The wanted answer is 300 if the inputs differ and -300 if not. Subtract the chip's answer, divide by 32
    to the nearest whole number and clip to -8 to 7. That is the output error.
 6. For each hidden unit: clear, give the back command on bank 3 with that unit's lane and the output error,
@@ -192,26 +209,37 @@ Training two layers on a task one layer cannot learn, telling whether two inputs
    whole number, and clip. That is the hidden unit's error.
 7. Give learn on bank 3 with the output error and rate 2. Reload the inputs. Give learn on each hidden bank
    with its own error and rate 1.
-8. Repeat. In the bit-exact software model (not measured on a chip), 268 of 300 random starts had all four answers right after 1,600 steps,
-   and 238 after 800. One layer taught the same task never gets all four right.
+8. Repeat. In the bit-exact software model (not measured on a chip), 268 of 300 random starts had all
+   four answers right (the right sign and at least 75 in size) after 1,600 steps, and 238 after 800. One
+   layer taught the same task never gets all four right.
 
 Checking a learn, undoing it, and catching a fault put in on purpose:
 
-1. Load eight weights into bank 1 and eight activations. Give command 7 with 0x10 on the data pins and
-   bank 1 chosen: that seals the bank. Wait 19 clocks.
-2. Give a learn for bank 1 and wait 62 clocks. Set view 1 (command 7, data 0x61), wait four clocks and
-   read byte 0. Bit 6 is set: the learn was checked and can be undone. Bits 1 and 0 are clear.
-3. Probe the eight lanes and note the copies (set view 0 first, with command 7, data 0x60). A probe while
-   the checker is idle disturbs nothing.
+1. Start from a reset, or clear the flags (command 7, data 0x80). Load eight weights into bank 1 and eight
+   activations. Give command 7 with 0x10 on the data pins and bank 1 chosen: that seals the bank. Wait 19
+   clocks.
+2. Give a learn for bank 1 and wait 62 clocks. With `uio_in[4:3]` at 0, set view 1 (command 7, data
+   0x61), wait four clocks and read byte 0. Bit 6 is set: the learn was checked and can be undone. Bits 1
+   and 0 are clear. If the learn drove two or more copies to a stop (a weight of -8 already sits on the
+   bottom one), bit 3 is set instead: such a learn is not checked and cannot be undone, so start again
+   from step 1 with other weights or another learn.
+3. Set view 0 (command 7, data 0x60) and probe the eight lanes: these are the copies after the learn. A
+   probe while the checker is idle disturbs nothing.
 4. Give undo (command 7, data 0x30) and wait 46 clocks. Probe the lanes again: every copy is what it was
-   before the learn, to the last bit, also when the learn drove one copy to its largest or smallest value.
+   before the learn (its loaded weight times 256), to the last bit, also when the learn drove one copy to
+   its largest or smallest value.
 5. Set the target lane (data 0x50 plus the lane) and arm a fault (data 0x70 plus a bit from 0 to 11). Give
-   a learn for bank 1 and wait 62 clocks. In view 1, bit 1 of byte 0 is now set and the seal is gone: the
-   learn's result was changed after it was written, and the check caught it. View 3 gives T0 and T1. If no
-   copy is at a stop, T1 divided by T0 is 8 less the lane the fault is in, and T0 is the size of the fault
-   (or 4096 less that size, when the copy was close to a stop).
-6. Seal again, flip a bit (data 0x40 plus the bit), wait 8 clocks and give check (data 0x20). After 19
-   clocks bit 0 of byte 0 is set: the bank no longer matches its signatures.
+   the same learn as in step 2 and wait 62 clocks. In view 1, read as in step 2, bit 1 of byte 0 is now set
+   and the seal is gone: the learn's result was changed after it was written, and the check caught it. (If
+   the fault puts a second copy on a stop, bit 3 is set instead and the seal is kept.) View 3 (data 0x63)
+   gives T0 and T1, a byte at a time, each selected one clock before it is read. If no copy is at a stop,
+   before or after the fault, T1 divided by T0 is 8 less the lane the fault is in, and T0 is the copy as it
+   should have been less the copy as written: 2 to the power of the bit in size. The one exception is when
+   the faulty copy less the learn's change falls outside -2048 to 2047: then 4096 is added to T0 or taken
+   from it, and its size is 4096 minus 2 to the power of the bit.
+6. Set view 1 again (data 0x61). With bank 1 chosen throughout, seal again (data 0x10) and wait 19 clocks,
+   flip a bit (data 0x40 plus the bit), wait 8 clocks and give check (data 0x20). After 19 clocks bit 0 of
+   byte 0 is set (bit 1 is still set from step 5): the bank no longer matches its signatures.
 
 ## External hardware
 

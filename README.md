@@ -20,7 +20,8 @@ measure the checks on the chip itself.
 - The test that runs the design against the model: [test/test.py](test/test.py)
 
 The clock is 50 MHz. The work is split into ten short steps so that each fits in one clock. With no
-command to carry out the chip sleeps: the clock is stopped for all but the 47 registers that watch the pins.
-Command 7 keeps it awake.
+command to carry out the chip sleeps: the clock is stopped for all but 47 registers, those that watch the pins,
+count the gate's clocks and hold the checker's display.
+Command 7 with 0 on the data pins keeps it awake.
 
 Made by LogicLoom Limited, Kenya.

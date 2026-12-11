@@ -48,7 +48,8 @@
 //     and the learn is lost;
 //   - of two learns for the same bank presented one or two clocks apart, only the
 //     later takes effect. Three clocks apart, both do.
-// Only the byte selector `show` acts at once.
+// In view 0 the byte selector `show` acts at once; in the checker's views 1 to 3 the
+// byte shown is the one `show` chose on the clock before.
 //
 // Two things keep each step short on a slow process. Every add is done in three
 // parts at once (module mnara_add), so a carry never has to cross the whole word.
@@ -56,26 +57,29 @@
 // several registers that hold the same value, one for each lane, so that no
 // register has to drive more than about a dozen cells.
 //
-// SLEEPING. Only the registers that watch the pins are clocked all the time. Every
+// SLEEPING. Only the registers that watch the pins, count the gate's clocks and hold
+// the checker's display are clocked all the time. Every
 // other register gets its clock through one gate, which opens when a command, a
 // clear or a reset has been read from the pins and closes again once the command
 // has passed through every step, and stays open while the checker is at work. An idle
 // chip clocks 47 of its registers.
 // Command 7 with 0 in data[7:4] carries nothing out but keeps the gate open: a host
 // that holds it on the pins whenever it has no work has a chip that never sleeps.
-// With another value in data[7:4] it is a command for the checker.
+// With 1 to 8 in data[7:4] it is a command for the checker; 9 to 15 do nothing, as 0.
 // The pins follow the Tiny Tapeout module template.
 //
 //   ui_in[7:0]   data. load weight: weight in [3:0]. load activation: all 8 bits.
 //                learn: error in [3:0], rate in [5:4]. probe: lane in [2:0].
 //                back: lane in [2:0], error in [7:4].
 //   uio_in[7], uio_in[1:0]   command: 0 idle, 1 load weight, 2 load activation,
-//                3 fire, 4 learn, 5 probe, 6 back, 7 stay awake (nothing is
-//                carried out, but the clock is kept on)
+//                3 fire, 4 learn, 5 probe, 6 back, 7 with 0 in data[7:4]: stay
+//                awake (nothing is carried out, but the clock is kept on); with
+//                1 to 8 there: a command for the checker
 //   uio_in[2]    clear the sum and the count, and drop every fire, back or probe still
 //                on its way (weights and activations are kept; loads and learn still happen)
 //   uio_in[4:3]  which byte to show: 0 sum[7:0], 1 sum[15:8], 2 sum[23:16], 3 count
-//   uio_in[6:5]  weight bank, for load weight, fire, learn, probe and back
+//   uio_in[6:5]  weight bank, for load weight, fire, learn, probe and back, and for
+//                the checker's seal, check and flip
 //   uo_out[7:0]  the chosen byte
 //
 // A load pushes the new value into slot 0 and moves the others up one slot. A
@@ -221,9 +225,9 @@ module tt_um_mnara_engine #(
     // The registers above watch the pins and are clocked all the time. Every register
     // below gets its clock through one gate. It opens for the clock on which a
     // command, a clear or a reset read from the pins reaches step 2, and stays open
-    // for LINGER more clocks. Command 7 opens it too and does nothing else, so sleeping
-    // can be switched off from the pins. A command needs eight of those to pass through steps 3
-    // to 10; the rest are spare. While the gate is shut nothing is on its way, so
+    // for LINGER more clocks. A command needs eight of those LINGER clocks to pass
+    // through steps 3 to 10; the rest are spare. Command 7 opens the gate too, and with
+    // 0 in data[7:4] does nothing else, so sleeping can be switched off from the pins. While the gate is shut nothing is on its way, so
     // no register below would change anything that matters.
     localparam [3:0] LINGER = 4'd11;
     reg  [3:0] linger;
